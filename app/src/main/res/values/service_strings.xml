@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tap_service_name">纸飞机助手 · 自动点击</string>
+    <string name="tap_service_description">在你启动识别后，检查前台游戏窗口。白色飞机进入绿色区域时，轻点游戏圆环的中心。你可以随时在助手或通知栏停止。</string>
+</resources>

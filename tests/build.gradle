@@ -1,0 +1,31 @@
+plugins {
+    id 'java'
+}
+
+sourceSets {
+    regression {
+        java {
+            srcDirs = ['src/regression/java', '../app/src/main/java']
+            include 'com/paperflight/assist/FlightTracker.java', 'com/paperflight/assist/FramePixels.java'
+            include 'com/paperflight/assist/FlightTrackerTest.java', 'com/paperflight/assist/FramePixelsRegression.java'
+        }
+    }
+}
+
+def trackerRegression = tasks.register('trackerRegression', JavaExec) {
+    group = 'verification'
+    description = 'Runs the tracker against simulated game frames and an optional reference screenshot.'
+    classpath = sourceSets.regression.runtimeClasspath
+    mainClass = 'com.paperflight.assist.FlightTrackerTest'
+    maxHeapSize = '256m'
+    systemProperty 'java.awt.headless', 'true'
+
+    def screenshot = providers.gradleProperty('referenceScreenshot')
+    if (screenshot.isPresent()) {
+        args rootProject.file(screenshot.get()).absolutePath
+    }
+}
+
+tasks.named('check') {
+    dependsOn trackerRegression
+}

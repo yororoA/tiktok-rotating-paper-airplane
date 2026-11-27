@@ -1,0 +1,24 @@
+# Android Studio and local SDK settings
+.idea/
+*.iml
+local.properties
+.DS_Store
+
+# Build outputs, APKs and device captures
+.gradle/
+**/build/
+/dist/
+*.apk
+*.aab
+/captures/
+*.hprof
+
+# Local signing material and credentials
+*.jks
+*.keystore
+*.p12
+key.properties
+keystore.properties
+.env
+.env.*
+!.env.example
