@@ -26,7 +26,7 @@ public final class FlightTrackerTest {
         return Math.atan2(Math.sin(a - b), Math.cos(a - b));
     }
 
-    private static BufferedImage scene(double plane, double target, double half, boolean drawPlane) {
+    private static BufferedImage board(double target, double half, int thickness, int cap) {
         BufferedImage image = new BufferedImage(W, H, BufferedImage.TYPE_INT_RGB);
         Graphics2D g = image.createGraphics();
         g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
@@ -36,34 +36,46 @@ public final class FlightTrackerTest {
         g.setStroke(new BasicStroke(46));
         g.drawOval(X - R, Y - R, 2 * R, 2 * R);
         g.setColor(new Color(104, 194, 69));
-        g.setStroke(new BasicStroke(44, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-        g.draw(new Arc2D.Double(X - R, Y - R, 2 * R, 2 * R,
-                -Math.toDegrees(target + half), Math.toDegrees(half * 2), Arc2D.OPEN));
+        if (half > 0) {
+            g.setStroke(new BasicStroke(thickness, cap, BasicStroke.JOIN_ROUND));
+            g.draw(new Arc2D.Double(X - R, Y - R, 2 * R, 2 * R,
+                    -Math.toDegrees(target + half), Math.toDegrees(half * 2), Arc2D.OPEN));
+        }
         // Bright controls and the bottom effects thumbnail are present in the capture.
         g.setColor(Color.WHITE);
         g.fillOval(318, 305, 23, 23);
         g.fillRect(318, 389, 17, 5);
         g.setColor(new Color(123, 202, 69));
         g.fillRoundRect(45, 638, 55, 50, 10, 10);
-        if (drawPlane) {
-            double[][] vertices = {{0, .153}, {.134, -.10}, {0, -.023}, {-.134, -.10}};
-            Path2D path = new Path2D.Double();
-            double rx = Math.cos(plane), ry = Math.sin(plane);
-            for (int i = 0; i < vertices.length; i++) {
-                double radial = R * (1 + vertices[i][0]), forward = R * vertices[i][1];
-                double x = X + rx * radial + ry * forward;
-                double y = Y + ry * radial - rx * forward;
-                if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
-            }
-            path.closePath();
-            g.setColor(Color.DARK_GRAY);
-            g.setStroke(new BasicStroke(2));
-            g.draw(path);
-            g.setColor(Color.WHITE);
-            g.fill(path);
-        }
         g.dispose();
         return image;
+    }
+
+    private static BufferedImage scene(double plane, double target, double half, boolean drawPlane) {
+        BufferedImage image = board(target, half, 44, BasicStroke.CAP_ROUND);
+        if (drawPlane) drawPlane(image, plane);
+        return image;
+    }
+
+    private static void drawPlane(BufferedImage image, double plane) {
+        Graphics2D g = image.createGraphics();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        double[][] vertices = {{0, .153}, {.134, -.10}, {0, -.023}, {-.134, -.10}};
+        Path2D path = new Path2D.Double();
+        double rx = Math.cos(plane), ry = Math.sin(plane);
+        for (int i = 0; i < vertices.length; i++) {
+            double radial = R * (1 + vertices[i][0]), forward = R * vertices[i][1];
+            double x = X + rx * radial + ry * forward;
+            double y = Y + ry * radial - rx * forward;
+            if (i == 0) path.moveTo(x, y); else path.lineTo(x, y);
+        }
+        path.closePath();
+        g.setColor(Color.DARK_GRAY);
+        g.setStroke(new BasicStroke(2));
+        g.draw(path);
+        g.setColor(Color.WHITE);
+        g.fill(path);
+        g.dispose();
     }
 
     private static FlightTracker.Result sample(BufferedImage frame, long at, long age, int lead) {
@@ -89,6 +101,49 @@ public final class FlightTrackerTest {
         System.out.printf("Screenshot center (%.1f, %.1f), plane %.1f°, sector %.1f° ± %.1f°%n",
                 r.tapX * W, r.tapY * H, Math.toDegrees(r.planeAngle),
                 Math.toDegrees(r.sectorAngle), Math.toDegrees(r.sectorHalfWidth));
+        turnedReferencePlane(original);
+    }
+
+    private static void turnedReferencePlane(BufferedImage original) {
+        // Only crop the user-supplied plane. Render the animated fixture locally.
+        BufferedImage sprite = new BufferedImage(126, 134, BufferedImage.TYPE_INT_ARGB);
+        for (int y = 0; y < sprite.getHeight(); y++) {
+            for (int x = 0; x < sprite.getWidth(); x++) {
+                int color = original.getRGB((117 + x) * original.getWidth() / 1080,
+                        (987 + y) * original.getHeight() / 2400);
+                int red = color >>> 16 & 255, green = color >>> 8 & 255, blue = color & 255;
+                int hi = Math.max(red, Math.max(green, blue));
+                int lo = Math.min(red, Math.min(green, blue));
+                if (hi < 105 || (hi - lo < 38 && lo > 125)) sprite.setRGB(x, y, color);
+            }
+        }
+        for (int yaw : new int[]{-24, 20}) {
+            tracker.reset();
+            long t = 0;
+            int hits = 0, recognized = 0;
+            for (int i = 0; i < 115; i++) {
+                t += new int[]{29, 35, 39, 30, 34}[i % 5];
+                double plane = -1.9 + t * .0079 + .015 * Math.sin(t * .023);
+                double marker = -.62 + t * .0008;
+                BufferedImage image = board(marker, .29, 38, BasicStroke.CAP_ROUND);
+                Graphics2D g = image.createGraphics();
+                g.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                g.translate(X + R * Math.cos(plane), Y + R * Math.sin(plane));
+                g.rotate(plane + Math.toRadians(163.7 + yaw));
+                g.scale(.77 / 3, .77 / 3);
+                g.drawImage(sprite, -51, -64, null);
+                g.dispose();
+                FlightTracker.Result r = sample(image, t, 5, 28);
+                if (r.detected) recognized++;
+                if (!r.shouldTap) continue;
+                if (r.delayMs > 0) tracker.delayedTapDispatched(t + 5 + r.delayMs);
+                long touch = t + 33 + r.delayMs;
+                double touchPlane = -1.9 + touch * .0079 + .015 * Math.sin(touch * .023);
+                check(Math.abs(delta(touchPlane, -.62 + touch * .0008)) < .34, "turned sprite missed");
+                hits++;
+            }
+            check(recognized >= 69 && hits >= 2, "lost moving reference sprite with yaw " + yaw);
+        }
     }
 
     private static void movingRounds() {
@@ -325,9 +380,86 @@ public final class FlightTrackerTest {
         }
     }
 
+    private static void wideToNarrowPass() {
+        int[] cadence = {28, 36, 41, 29, 31, 30, 39, 27};
+        for (int seed = 0; seed < 4; seed++) {
+            tracker.reset();
+            long t = 0, redrawAt = -1, stageStart = 0, blockedUntil = -1;
+            double markerStart = 0, planeStart = -1.5 + seed * .12;
+            double drift = .0004, rate = .0029;
+            int score = 0, attempts = 0, hits = 0;
+            for (int i = 0; i < 430 && hits < 8; i++) {
+                t += cadence[(i + seed) % cadence.length];
+                if (t < blockedUntil) continue;
+                if (redrawAt >= 0 && t >= redrawAt) {
+                    planeStart += rate * (redrawAt - stageStart);
+                    markerStart += drift * (redrawAt - stageStart) + 1.6 + (score % 3) * .47;
+                    stageStart = redrawAt;
+                    redrawAt = -1;
+                    if (++score == 5) {
+                        rate = Math.toRadians(420) / 1000;
+                        drift = Math.toRadians(36) / 1000;
+                    }
+                }
+                double half = Math.toRadians(score < 5 ? 38 : 10);
+                double plane = planeStart + rate * (t - stageStart) + .012 * Math.sin(t * .018);
+                double target = markerStart + drift * (t - stageStart);
+                BufferedImage frame = board(target, half, 42, BasicStroke.CAP_BUTT);
+                drawPlane(frame, plane);
+                FlightTracker.Result r = sample(frame, t, 3, 28);
+                if (!r.shouldTap) continue;
+                long dispatch = t + 3 + r.delayMs;
+                if (r.delayMs > 0) tracker.delayedTapDispatched(dispatch);
+                long touch = dispatch + (score < 5 ? 26 : 9);
+                blockedUntil = touch + 5;
+                double atTouch = planeStart + rate * (touch - stageStart) + .012 * Math.sin(touch * .018);
+                boolean landed = Math.abs(delta(atTouch, markerStart + drift * (touch - stageStart))) <= half;
+                if (score >= 5) {
+                    attempts++;
+                    if (landed) hits++;
+                }
+                if (landed && redrawAt < 0) redrawAt = touch + (score < 5 ? 57 : 16);
+            }
+            check(hits == 8 && attempts <= 10, "wide-round repaint delay stalled narrow play");
+        }
+    }
+
+    private static void thinGreenAndDisappearance() {
+        tracker.reset();
+        int hits = 0;
+        for (int i = 0; i < 150; i++) {
+            long t = i * 32L;
+            double target = -1.3 + t * .00027, plane = target - 1.3 + t * .0048;
+            BufferedImage image = board(target, .075, 10, BasicStroke.CAP_ROUND);
+            drawPlane(image, plane);
+            FlightTracker.Result r = sample(image, t, 5, 28);
+            if (!r.shouldTap) continue;
+            if (r.delayMs > 0) tracker.delayedTapDispatched(t + 5 + r.delayMs);
+            check(Math.abs(delta(plane + (33 + r.delayMs) * .0048, target)) < .114,
+                    "thin moving marker missed");
+            hits++;
+        }
+        check(hits >= 2, "airplane repeatedly crossed a thin green marker without a tap");
+
+        tracker.reset();
+        for (int i = 0; i < 12; i++) {
+            double plane = (i * 17 - 95) * Math.toRadians(420) / 1000;
+            // Remove the entire marker exactly as the plane reaches its angle.
+            // The last known marker is recent, and angular coincidence is real.
+            BufferedImage image = board(0, i < 5 ? Math.toRadians(8) : 0, 35, BasicStroke.CAP_BUTT);
+            drawPlane(image, plane);
+            FlightTracker.Result r = sample(image, 1000 + i * 17L, 1, 10);
+            if (i >= 5) check(!r.detected && !r.shouldTap, "vanished marker generated a tap");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         FramePixelsRegression.run();
+        TrackingStatsRegression.run();
         if (args.length > 0) userScreenshot(args[0]);
+        Stage13Regression.run(System.getProperty("stage13Screenshot"));
+        wideToNarrowPass();
+        thinGreenAndDisappearance();
         colorOrderAndRestart();
         rejectedTapKeepsTrack();
         narrowTargetsAtLowFrameRates();

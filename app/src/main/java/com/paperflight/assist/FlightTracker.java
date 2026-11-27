@@ -45,11 +45,17 @@ public final class FlightTracker {
     private int[] queue = new int[0];
     private int[] spanStart, spanEnd;
     private int spanCount;
-    private final int[] sectorPixels = new int[BINS * 9];
+    private static final double[] SECTOR_RADII = {1, .978, 1.022, .95, 1.05, .91, 1.09, .865, 1.135, .75, 1.21};
+    private static final int RADII = SECTOR_RADII.length;
+    private final int[] sectorPixels = new int[BINS * RADII];
     private boolean abgr;
     private double preparedX, preparedY, preparedRadius;
     private final boolean[] greenBins = new boolean[BINS];
-    private double cx, cy, radius, sectorAngle, halfWidth;
+    private final int[] currentGreenRadii = new int[BINS], observedGreenRadii = new int[BINS];
+    private double cx, cy, radius, sectorAngle, halfWidth, planeReach;
+    private long markerAt;
+    private int markerSamples;
+    private double markerAngle, markerHalf, markerRate;
     private long lastSearch, lastSeen, previousFrame, lastTap, tapDispatch;
     private final long[] times = new long[7];
     private final double[] planes = new double[times.length];
@@ -67,6 +73,8 @@ public final class FlightTracker {
 
     public void reset() {
         radius = 0;
+        markerAt = -1;
+        markerSamples = 0;
         samples = 0;
         lastSearch = lastSeen = previousFrame = lastTap = tapDispatch = -1;
         plannedDue = NO_TAP;
@@ -137,7 +145,7 @@ public final class FlightTracker {
             }
             if (radius == 0) return MISSING;
             double plane = findPlane();
-            if (Double.isNaN(plane) || !findSector(plane)) {
+            if (Double.isNaN(plane) || !trackSector(plane, frameTimeMs)) {
                 plannedDue = NO_TAP;
                 return MISSING;
             }
@@ -280,12 +288,9 @@ public final class FlightTracker {
 
         for (int i = 0; i < BINS; i++) {
             double dx = radius * COS[i], dy = radius * SIN[i];
-            int base = i * 9;
-            for (int k = -3; k <= 3; k++) {
-                sectorPixels[base + k + 3] = ringPixel(dx, dy, 1 + k * 0.045);
+            for (int j = 0; j < RADII; j++) {
+                sectorPixels[i * RADII + j] = ringPixel(dx, dy, SECTOR_RADII[j]);
             }
-            sectorPixels[base + 7] = ringPixel(dx, dy, 0.75);
-            sectorPixels[base + 8] = ringPixel(dx, dy, 1.21);
         }
     }
 
@@ -329,16 +334,27 @@ public final class FlightTracker {
                     count = visit(q + width, count);
                 }
                 mask[p] = 1;
-                if (count < rr * 0.010 || count > rr * 0.046) continue;
+                if (count < Math.max(32, rr * 0.0055) || count > rr * 0.046) continue;
                 double px = (double) sumX / count, py = (double) sumY / count;
                 double dx = px - cx, dy = py - cy;
                 double dist = Math.hypot(dx, dy);
                 if (Math.abs(dist / radius - 1) > 0.105) continue;
-                double shape = planeShape(px, py, dx / dist, dy / dist, Math.sqrt(count / 0.025));
+                double scale = Math.sqrt(count / 0.025);
+                // The camera and track can be pale enough to pass isWhite().
+                // Fit the silhouette to this particular connected component.
+                for (int j = 0; j < count; j++) mask[queue[j]] = 3;
+                double shape = planeShape(px, py, dx / dist, dy / dist, scale);
+                if (shape < 0.73) {
+                    shape = Math.max(shape, orientedShape(px, py, count, scale) - 0.08);
+                }
+                for (int j = 0; j < count; j++) mask[queue[j]] = 2;
+                mask[p] = 1;
                 double score = shape - 0.7 * Math.abs(dist / radius - 1);
+                if (count < rr * 0.010) score -= 0.035;
                 if (score > best) {
                     best = score;
                     angle = Math.atan2(dy, dx);
+                    planeReach = Math.min(0.24, 0.18 * scale / radius + STEP);
                 }
             }
         }
@@ -351,6 +367,30 @@ public final class FlightTracker {
             queue[count++] = p;
         }
         return count;
+    }
+
+    // The nose may lag the tangent while the sprite turns. The third central
+    // moment of a triangular component points to its three possible vertex
+    // directions. Validate those against the notched wings, using a stricter
+    // threshold for this orientation-independent match.
+    private double orientedShape(double x, double y, int count, double scale) {
+        double real = 0, imaginary = 0, spread = 0;
+        for (int i = 0; i < count; i++) {
+            int p = queue[i];
+            double dx = p % width - x, dy = p / width - y;
+            double xx = dx * dx, yy = dy * dy;
+            real += dx * (xx - 3 * yy);
+            imaginary += dy * (3 * xx - yy);
+            spread += xx + yy;
+        }
+        if (Math.hypot(real, imaginary) < 0.43 * spread * Math.sqrt(spread / count)) return 0;
+        double angle = Math.atan2(imaginary, real) / 3;
+        double best = 0;
+        for (int i = 0; i < 3; i++, angle += TURN / 3) {
+            double match = planeShape(x, y, -Math.sin(angle), Math.cos(angle), scale);
+            best = Math.max(best, match);
+        }
+        return best;
     }
 
     // Compare the neutral pixels with a rotating dart silhouette in both tangential
@@ -368,7 +408,7 @@ public final class FlightTracker {
                 int sx = (int) (x + (rx * radial + ry * along) * scale + 0.5);
                 int sy = (int) (y + (ry * radial - rx * along) * scale + 0.5);
                 boolean white = sx >= 0 && sx < width && sy >= 0 && sy < height
-                        && isWhite(pixels[sy * width + sx]);
+                        && mask[sy * width + sx] == 3;
                 if (a || white) unionA++;
                 if (a && white) matchA++;
                 if (b || white) unionB++;
@@ -380,14 +420,15 @@ public final class FlightTracker {
 
     private boolean findSector(double plane) {
         for (int i = 0; i < BINS; i++) {
-            int base = i * 9;
-            int hits = 0;
-            for (int j = base; j < base + 7 && hits < 2; j++) {
-                if (isGreen(pixels[sectorPixels[j]])) hits++;
+            int base = i * RADII;
+            int radii = 0;
+            for (int j = 0; j < RADII - 2; j++) {
+                if (isGreen(pixels[sectorPixels[base + j]])) radii |= 1 << j;
             }
+            currentGreenRadii[i] = radii;
             // A green camera background extending on both sides is not a track marker.
-            greenBins[i] = hits >= 2 && !(isGreen(pixels[sectorPixels[base + 7]])
-                    && isGreen(pixels[sectorPixels[base + 8]]));
+            greenBins[i] = (radii & (radii - 1)) != 0 && !(isGreen(pixels[sectorPixels[base + RADII - 2]])
+                    && isGreen(pixels[sectorPixels[base + RADII - 1]]));
         }
         int anchor = -1;
         for (int i = 0; i < BINS; i++) {
@@ -423,6 +464,67 @@ public final class FlightTracker {
         if (best < 5 || best > BINS * 0.72) return false;
         sectorAngle = wrap((end - (best - 1) * 0.5) * STEP);
         halfWidth = best * STEP * 0.5;
+        return true;
+    }
+
+    private boolean trackSector(double plane, long frame) {
+        if (!findSector(plane)) {
+            // A remembered marker alone can never authorize a tap.
+            markerSamples = 0;
+            return false;
+        }
+        long age = frame - markerAt;
+        double expected = wrap(markerAngle + markerRate * age);
+        double shift = Math.abs(wrap(sectorAngle - expected));
+        // Remember independently observed geometry. The airplane can cover an
+        // endpoint or split a short marker. Only restore the missing part if it
+        // fits behind this frame's measured airplane and the rest is still green.
+        if (markerSamples >= 3 && samples >= 3 && age >= 0 && age <= 80
+                && Math.abs(markerRate) <= .006 && (lastTap < 0 || frame - lastTap > 125)
+                && Math.abs(wrap(plane - expected)) <= markerHalf + planeReach
+                && halfWidth + STEP < markerHalf && shift + halfWidth <= markerHalf + 2 * STEP
+                && missingOnlyBehindPlane(plane, expected)) {
+            sectorAngle = expected;
+            halfWidth = markerHalf;
+            // Do not timestamp an inferred sector. Only pixels extend its lifetime.
+            return true;
+        }
+        boolean sameMarker = markerAt >= 0 && age >= 0 && age <= 120
+                && shift <= 0.06 + age * .007 && Math.abs(halfWidth - markerHalf) < 0.10;
+        if (age > 0 && sameMarker) {
+            double rate = wrap(sectorAngle - markerAngle) / age;
+            markerRate += .35 * (rate - markerRate);
+        } else if (!sameMarker) {
+            markerRate = 0;
+        }
+        markerSamples = sameMarker ? Math.min(4, markerSamples + (age > 0 ? 1 : 0)) : 1;
+        markerAt = frame;
+        markerAngle = sectorAngle;
+        markerHalf = halfWidth;
+        System.arraycopy(currentGreenRadii, 0, observedGreenRadii, 0, BINS);
+        return true;
+    }
+
+    private boolean missingOnlyBehindPlane(double plane, double expected) {
+        int movedBins = (int) Math.round(wrap(expected - markerAngle) / STEP);
+        for (int i = 0; i < BINS; i++) {
+            if (Math.abs(wrap(i * STEP - expected)) >= markerHalf - STEP) continue;
+            int old = (i - movedBins + BINS) % BINS;
+            // Use radius samples that were green across neighboring rays as well.
+            // A new marker can be shorter even at the exact same angle; missing
+            // green must now contain the white paper or its antialiased outline.
+            int missing = observedGreenRadii[old] & observedGreenRadii[(old + 1) % BINS]
+                    & observedGreenRadii[(old + BINS - 1) % BINS] & ~currentGreenRadii[i];
+            if (missing == 0) continue;
+            if (Math.abs(wrap(i * STEP - plane)) > planeReach) return false;
+            while (missing != 0) {
+                int radial = Integer.numberOfTrailingZeros(missing);
+                int p = sectorPixels[i * RADII + radial];
+                if (!isWhite(pixels[p]) && !isWhite(pixels[p - 2]) && !isWhite(pixels[p + 2])
+                        && !isWhite(pixels[p - width * 2]) && !isWhite(pixels[p + width * 2])) return false;
+                missing &= missing - 1;
+            }
+        }
         return true;
     }
 
@@ -471,9 +573,17 @@ public final class FlightTracker {
             return NO_TAP;
         }
 
+        if (Math.abs(planes[samples - 1] - planes[0]) < 0.018
+                && Math.abs(planes[samples - 1] - planes[samples - 2]) < 0.010) return NO_TAP;
         double speed = planeSpeed - sectorSpeed;
         long span = frame - times[0];
-        double lookAhead = age + Math.max(0, Math.min(120, leadMs)) + pipelineCorrection;
+        double halfPassMs = Math.abs(speed) < .0001 ? Double.POSITIVE_INFINITY : halfWidth / Math.abs(speed);
+        boolean shortPass = halfWidth < Math.toRadians(22) && halfPassMs < 85;
+        // A wide-round score may take several display frames to redraw. That
+        // observed turnaround is not all touch latency, so it must not advance
+        // a short crossing by an entire hit window. The manual lead stays intact.
+        double extra = shortPass ? Math.min(pipelineCorrection, halfPassMs * .10) : pipelineCorrection;
+        double lookAhead = age + Math.max(0, Math.min(120, leadMs)) + extra;
         // Never extrapolate far beyond the history supporting the speed estimate.
         if (span < 22 || lookAhead > span * 1.6 + 22
                 || latestResidual > Math.max(0.055, Math.min(halfWidth * 0.36, Math.abs(speed) * 14))) {
@@ -484,7 +594,8 @@ public final class FlightTracker {
         // open so a fast plane at a low frame rate can still be observed in time.
         double safeWidth = Math.min(halfWidth * 0.55, Math.max(0.10, halfWidth * 0.40));
         double passedCenter = predicted * Math.signum(speed);
-        if (Math.abs(predicted) <= safeWidth && passedCenter <= Math.max(0.035, safeWidth * 0.55)) {
+        double immediateWidth = shortPass ? Math.min(safeWidth, Math.max(.012, halfWidth * .10)) : safeWidth;
+        if (Math.abs(predicted) <= immediateWidth && passedCenter <= Math.max(0.035, safeWidth * 0.55)) {
             recordTap(frame, dispatch);
             return 0;
         }
@@ -506,7 +617,7 @@ public final class FlightTracker {
                 return 0;
             }
         }
-        if (travelPerFrame <= safeWidth * 1.55) return NO_TAP;
+        if (!shortPass && travelPerFrame <= safeWidth * 1.55) return NO_TAP;
 
         // A narrow window may fall between the same two samples on *every* lap.
         // Schedule only along a recently consistent inbound trajectory, before the
@@ -514,6 +625,12 @@ public final class FlightTracker {
         double maxDelay = Math.min(50, cadence - 2);
         double desired = -passedCenter / Math.abs(speed);
         long delay = passedCenter < 0 ? Math.round(Math.min(desired, maxDelay)) : 0;
+        // When the next frame should be closer to the middle than an early
+        // clipped plan, use that new observation instead of tapping at the edge.
+        if (shortPass && desired > maxDelay
+                && (desired >= cadence || desired - maxDelay > cadence - desired + 1)) {
+            return NO_TAP;
+        }
         double horizon = lookAhead + delay;
         if (delay < 0 || horizon > span * 1.6 + 22) return NO_TAP;
         double error = modelError(speed, horizon);

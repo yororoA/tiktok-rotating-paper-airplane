@@ -2,6 +2,9 @@
     <string name="app_name">纸飞机助手</string>
     <string name="demo_label">命中示意</string>
     <string name="hero_title">进入绿区\n自动点击</string>
+    <string name="recent_report">查看最近识别数据</string>
+    <string name="report_title">点击与识别统计</string>
+    <string name="copy_report">复制数据</string>
     <string name="setup_title">运行设置</string>
     <string name="access_name">无障碍点击</string>
     <string name="access_desc">使用系统手势点击游戏画面</string>
@@ -29,7 +32,7 @@
     <string name="badge_access_off">去开启</string>
     <string name="badge_capture_off">待授权</string>
     <string name="badge_capture_on">共享中</string>
-    <string name="status_taps">%1$s · 已点击 %2$d 次</string>
+    <string name="status_taps">%1$s · 已完成点击 %2$d 次</string>
     <string name="access_row_action">%1$s，%2$s，打开系统无障碍设置</string>
     <string name="chevron" translatable="false">›</string>
 

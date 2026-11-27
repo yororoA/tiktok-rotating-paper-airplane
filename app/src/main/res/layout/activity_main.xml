@@ -92,6 +92,11 @@
                         android:contentDescription="@string/lead_accessible" android:paddingStart="8dp" android:paddingEnd="8dp"
                         android:progressTint="@color/flight_green" android:thumbTint="@color/flight_green"/>
                 </LinearLayout>
+                <Button android:id="@+id/recent_report" style="?android:attr/borderlessButtonStyle"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_gravity="center_horizontal" android:minHeight="48dp"
+                    android:text="@string/recent_report" android:textColor="@color/flight_green"
+                    android:textAllCaps="false" android:visibility="gone"/>
             </LinearLayout>
         </ScrollView>
         <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"

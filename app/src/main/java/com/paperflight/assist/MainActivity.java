@@ -2,7 +2,10 @@ package com.paperflight.assist;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
@@ -39,7 +42,7 @@ public final class MainActivity extends Activity {
     };
 
     private TextView badge, accessTag, shareTag, detail, leadValue;
-    private View accessRow;
+    private View accessRow, recentReport;
     private Button action;
     private String localMessage = "";
     private boolean consentPending;
@@ -61,6 +64,8 @@ public final class MainActivity extends Activity {
         detail = findViewById(R.id.session_detail);
         leadValue = findViewById(R.id.lead_value);
         action = findViewById(R.id.action);
+        recentReport = findViewById(R.id.recent_report);
+        recentReport.setOnClickListener(view -> showReport());
         findViewById(R.id.setup_card).setClipToOutline(true);
         accessRow.setOnClickListener(view -> openAccessibilitySettings());
         action.setOnClickListener(view -> onPrimaryAction());
@@ -207,6 +212,19 @@ public final class MainActivity extends Activity {
         render();
     }
 
+    private void showReport() {
+        String report = CaptureService.getLastReport();
+        if (TextUtils.isEmpty(report)) return;
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.report_title)
+                .setMessage(report)
+                .setPositiveButton(android.R.string.ok, null)
+                .setNeutralButton(R.string.copy_report, (dialog, which) ->
+                        getSystemService(ClipboardManager.class).setPrimaryClip(
+                                ClipData.newPlainText(getString(R.string.report_title), report)))
+                .show();
+    }
+
     private Boolean lastRunning;
     private void render() {
         boolean running = CaptureService.isRunning();
@@ -247,6 +265,7 @@ public final class MainActivity extends Activity {
         else if (status == null || status.isEmpty()) status = getString(connected ? R.string.ready_tip : R.string.access_tip);
         if (running) status = getString(R.string.status_taps, status, CaptureService.getTapCount());
         setTextIfChanged(detail, status);
+        recentReport.setVisibility(TextUtils.isEmpty(CaptureService.getLastReport()) ? View.GONE : View.VISIBLE);
     }
 
     private static void setTextIfChanged(TextView view, String next) {

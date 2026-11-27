@@ -41,11 +41,13 @@ public final class CaptureService extends Service {
     private static final int NOTIFICATION_ID = 17;
     private static volatile CaptureService active;
     private static volatile String status = "";
+    private static volatile String lastReport = "";
     private static volatile int tapCount;
     private static volatile int leadMs = 28;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final FlightTracker tracker = new FlightTracker();
+    private final TrackingStats stats = new TrackingStats();
     private HandlerThread thread;
     private Handler worker;
     private volatile boolean closing;
@@ -111,6 +113,7 @@ public final class CaptureService extends Service {
         return service != null && service.closing;
     }
     public static String getStatus(Context context) { return status; }
+    public static String getLastReport() { return lastReport; }
     public static int getTapCount() { return tapCount; }
 
     public static int getLeadMs(Context context) {
@@ -177,6 +180,7 @@ public final class CaptureService extends Service {
         }
         if (active == this) return START_NOT_STICKY;
         active = this;
+        lastReport = "";
         tapCount = 0;
         leadMs = getLeadMs(this);
         try {
@@ -352,10 +356,12 @@ public final class CaptureService extends Service {
             if (captureReady != (pause == null)) {
                 captureReady = pause == null;
                 resetTracking();
+                if (!captureReady) publishReport();
                 worker.removeCallbacks(checkFrameFlow);
                 if (captureReady) {
                     updateStatus("正在寻找飞机和绿块");
                     lastUsableFrameAt = System.nanoTime() / 1_000_000L;
+                    stats.beginSegment(lastUsableFrameAt);
                     nextReaderRepairAt = 0;
                     repairBackoffMs = 1000;
                     worker.postDelayed(checkFrameFlow, 350);
@@ -402,8 +408,11 @@ public final class CaptureService extends Service {
             if (stamp != 0 && stamp == lastImageStamp) return;
             lastImageStamp = stamp;
             long frameTime = frameTimeMs(stamp, now);
+            // An out-of-order buffer cannot contradict a plan based on a newer
+            // game pose. The original plan still has its own deadline and checks.
+            if (plannedTap != null && frameTime <= plannedTap.frameTime) return;
             if (now - frameTime > 95) {
-                if (plannedTap != null) discardPlan();
+                if (plannedTap != null) dropPlan(TrackingStats.TapOutcome.EXPIRED);
                 return;
             }
             lastUsableFrameAt = now;
@@ -412,18 +421,21 @@ public final class CaptureService extends Service {
                 nextReaderRepairAt = 0;
             }
             if (pendingGesture != null) return;
-            if (plannedTap != null) {
-                if (!canDispatch(plannedTap.version)) discardPlan();
-            }
-            if (plannedTap != null) {
-                if (frameTime <= plannedTap.frameTime) return;
-                cancelPlannedTap();
-            } else if (frameTime < nextFrameMs) return;
+            if (plannedTap != null && !canDispatch(plannedTap.version)) dropPlan(TrackingStats.TapOutcome.CONTEXT_CHANGED);
+            if (plannedTap == null && frameTime < nextFrameMs) return;
             long version = windowVersion;
             unpack(image);
             long beforeAnalyze = System.nanoTime() / 1_000_000L;
             FlightTracker.Result result = tracker.analyzeAbgr(pixels, image.getWidth(), image.getHeight(),
                     frameTime, beforeAnalyze, leadMs);
+            if (plannedTap != null) {
+                // The tracker has already evaluated this image. Keep its new
+                // prediction (including a reconfirmation of the same due time).
+                stats.outcome(plannedTap.predictedAt, beforeAnalyze, result.shouldTap
+                        ? TrackingStats.TapOutcome.REPLACED : TrackingStats.TapOutcome.NEW_FRAME);
+                cancelPlannedTap();
+            }
+            stats.frame(beforeAnalyze, result.detected, result.shouldTap, result.sectorHalfWidth);
             if (result.detected) lastDetectionMs = beforeAnalyze;
             boolean tracking = lastDetectionMs != 0 && beforeAnalyze - lastDetectionMs < 240;
             long interval = tracking ? 17 : 72;
@@ -433,15 +445,22 @@ public final class CaptureService extends Service {
                 nextFrameMs = nextFrameMs == 0 || frameTime - nextFrameMs > interval
                         ? frameTime + interval : nextFrameMs + interval;
             }
-            if (result.shouldTap && !closing) {
+            if (result.shouldTap) {
                 int x = Math.round(result.tapX * (displayWidth - 1));
                 int y = Math.round(result.tapY * (displayHeight - 1));
-                if (result.delayMs == 0) dispatchTap(x, y, beforeAnalyze + 28, version, false);
-                else if (result.delayMs > 0 && result.delayMs <= 50 && canDispatch(version)) {
+                if (!canDispatch(version)) {
+                    stats.outcome(beforeAnalyze, beforeAnalyze, TrackingStats.TapOutcome.CONTEXT_CHANGED);
+                    if (result.delayMs == 0) tracker.tapNotDelivered();
+                    else tracker.discardTapPrediction();
+                } else if (result.delayMs == 0) dispatchTap(x, y, beforeAnalyze, beforeAnalyze + 28, version, false);
+                else if (result.delayMs > 0 && result.delayMs <= 50) {
                     long due = beforeAnalyze + result.delayMs;
-                    plannedTap = new PlannedTap(x, y, frameTime, due, version);
+                    plannedTap = new PlannedTap(x, y, frameTime, beforeAnalyze, due, version);
                     worker.postDelayed(plannedTap, Math.max(0, due - System.nanoTime() / 1_000_000L));
-                } else tracker.discardTapPrediction();
+                } else {
+                    stats.outcome(beforeAnalyze, beforeAnalyze, TrackingStats.TapOutcome.EXPIRED);
+                    tracker.discardTapPrediction();
+                }
             }
             updateStatus(tracking ? "正在跟踪飞机和绿块" : "正在寻找飞机和绿块");
         } catch (RuntimeException error) {
@@ -451,13 +470,14 @@ public final class CaptureService extends Service {
 
     private final class PlannedTap implements Runnable {
         final int x, y;
-        final long frameTime, due, version;
+        final long frameTime, predictedAt, due, version;
         final int revision = trackingRevision;
 
-        PlannedTap(int x, int y, long frameTime, long due, long version) {
+        PlannedTap(int x, int y, long frameTime, long predictedAt, long due, long version) {
             this.x = x;
             this.y = y;
             this.frameTime = frameTime;
+            this.predictedAt = predictedAt;
             this.due = due;
             this.version = version;
         }
@@ -465,7 +485,7 @@ public final class CaptureService extends Service {
         @Override public void run() {
             if (plannedTap != this) return;
             if (closing || !captureReady || revision != trackingRevision || !canDispatch(version)) {
-                discardPlan();
+                dropPlan(TrackingStats.TapOutcome.CONTEXT_CHANGED);
                 return;
             }
             // If a producer submitted a newer buffer while this task was queued,
@@ -473,12 +493,16 @@ public final class CaptureService extends Service {
             onFrame(reader);
             if (plannedTap != this) return;
             long deadline = due + 9;
-            if (closing || !captureReady || !canDispatch(version) || System.nanoTime() / 1_000_000L > deadline) {
-                discardPlan();
+            if (closing || !captureReady || !canDispatch(version)) {
+                dropPlan(TrackingStats.TapOutcome.CONTEXT_CHANGED);
+                return;
+            }
+            if (System.nanoTime() / 1_000_000L > deadline) {
+                dropPlan(TrackingStats.TapOutcome.EXPIRED);
                 return;
             }
             plannedTap = null;
-            dispatchTap(x, y, deadline, version, true);
+            dispatchTap(x, y, predictedAt, deadline, version, true);
         }
     }
 
@@ -488,19 +512,32 @@ public final class CaptureService extends Service {
         plannedTap = null;
     }
 
-    private void discardPlan() {
+    private void dropPlan(TrackingStats.TapOutcome cause) {
+        if (plannedTap == null) return;
+        stats.outcome(plannedTap.predictedAt, System.nanoTime() / 1_000_000L, cause);
         cancelPlannedTap();
         tracker.discardTapPrediction();
     }
 
-    private void dispatchTap(int x, int y, long deadline, long version, boolean delayed) {
-        if (!unlocked()) {
-            finish("屏幕已锁定，辅助已停止");
+    private void dispatchTap(int x, int y, long predictedAt, long deadline, long version, boolean delayed) {
+        GestureAttempt attempt = new GestureAttempt();
+        TrackingStats.TapOutcome outcome;
+        try {
+            if (!unlocked()) {
+                stats.outcome(predictedAt, System.nanoTime() / 1_000_000L, TrackingStats.TapOutcome.CONTEXT_CHANGED);
+                finish("屏幕已锁定，辅助已停止");
+                return;
+            }
+            outcome = TapAccessibilityService.tap(x, y, deadline, version, attempt, worker);
+        } catch (RuntimeException error) {
+            stats.outcome(predictedAt, System.nanoTime() / 1_000_000L, TrackingStats.TapOutcome.ERROR);
+            fail("系统点击服务已中断，请重新启动辅助", error);
             return;
         }
-        GestureAttempt attempt = new GestureAttempt();
-        if (TapAccessibilityService.tap(x, y, deadline, version, attempt, worker)) {
-            if (delayed) tracker.delayedTapDispatched(System.nanoTime() / 1_000_000L);
+        long sentAt = System.nanoTime() / 1_000_000L;
+        stats.outcome(predictedAt, sentAt, outcome);
+        if (outcome == TrackingStats.TapOutcome.ACCEPTED) {
+            if (delayed) tracker.delayedTapDispatched(sentAt);
             pendingGesture = attempt;
             worker.postDelayed(attempt, 600);
         } else if (!closing) {
@@ -549,7 +586,7 @@ public final class CaptureService extends Service {
     }
 
     private void resetTracking() {
-        cancelPlannedTap();
+        dropPlan(TrackingStats.TapOutcome.CONTEXT_CHANGED);
         trackingRevision++;
         tracker.reset();
         nextFrameMs = 0;
@@ -596,6 +633,8 @@ public final class CaptureService extends Service {
     // Release from the same looper that receives frames. A new consent result
     // stays queued until every old projection operation, including stop(), returns.
     private void releaseResources() {
+        dropPlan(TrackingStats.TapOutcome.CONTEXT_CHANGED);
+        publishReport();
         try {
             displays.unregisterDisplayListener(displayEvents);
             if (projection != null) projection.unregisterCallback(projectionEvents);
@@ -629,6 +668,11 @@ public final class CaptureService extends Service {
                 else stopSelf();
             });
         }
+    }
+
+    private void publishReport() {
+        String report = stats.finishSegment(System.nanoTime() / 1_000_000L);
+        if (!report.isEmpty()) lastReport = report + "\n点击提前量　" + leadMs + " ms";
     }
 
     private void completeShutdown() {

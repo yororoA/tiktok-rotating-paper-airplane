@@ -61,7 +61,18 @@ public final class TapAccessibilityService extends AccessibilityService {
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
-        if (watching) CaptureService.windowChanged();
+        if (!watching) return;
+        // Renaming an accessibility pane/window leaves its input region and
+        // ownership unchanged. Mixed changes and older APIs stay conservative.
+        if (Build.VERSION.SDK_INT >= 28
+                && titleOnly(event.getEventType(), event.getWindowChanges(), event.getContentChangeTypes())) return;
+        CaptureService.windowChanged();
+    }
+
+    static boolean titleOnly(int type, int windows, int content) {
+        return (type == AccessibilityEvent.TYPE_WINDOWS_CHANGED && windows == AccessibilityEvent.WINDOWS_CHANGE_TITLE)
+                || (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && content == AccessibilityEvent.CONTENT_CHANGE_TYPE_PANE_TITLE);
     }
 
     static boolean gameInForeground() {
@@ -104,10 +115,12 @@ public final class TapAccessibilityService extends AccessibilityService {
     }
 
     // Window list is ordered front to back. Recheck the actual destination at injection time.
-    static boolean tap(int x, int y, long deadlineMs, long windowVersion, GestureResultCallback callback,
-                       Handler handler) {
+    static TrackingStats.TapOutcome tap(int x, int y, long deadlineMs, long windowVersion,
+                                        GestureResultCallback callback, Handler handler) {
         TapAccessibilityService service = connected;
-        if (service == null || !service.watching || !CaptureService.isRunning()) return false;
+        if (service == null || !service.watching || !CaptureService.isRunning()) {
+            return TrackingStats.TapOutcome.CONTEXT_CHANGED;
+        }
         List<AccessibilityWindowInfo> windows = service.getWindows();
         Region region = new Region();
         boolean allowed = false;
@@ -128,14 +141,17 @@ public final class TapAccessibilityService extends AccessibilityService {
         } finally {
             for (AccessibilityWindowInfo window : windows) window.recycle();
         }
-        if (!allowed || connected != service || !CaptureService.canDispatch(windowVersion)
-                || System.nanoTime() / 1_000_000L > deadlineMs) return false;
+        if (!allowed || connected != service || !CaptureService.canDispatch(windowVersion)) {
+            return TrackingStats.TapOutcome.CONTEXT_CHANGED;
+        }
+        if (System.nanoTime() / 1_000_000L > deadlineMs) return TrackingStats.TapOutcome.EXPIRED;
         Path path = new Path();
         path.moveTo(x, y);
         GestureDescription tap = new GestureDescription.Builder()
                 .addStroke(new GestureDescription.StrokeDescription(path, 0, 24))
                 .build();
-        return service.dispatchGesture(tap, callback, handler);
+        return service.dispatchGesture(tap, callback, handler)
+                ? TrackingStats.TapOutcome.ACCEPTED : TrackingStats.TapOutcome.REJECTED;
     }
 
     @Override public void onInterrupt() {

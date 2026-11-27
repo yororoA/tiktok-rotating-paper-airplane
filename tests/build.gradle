@@ -7,7 +7,9 @@ sourceSets {
         java {
             srcDirs = ['src/regression/java', '../app/src/main/java']
             include 'com/paperflight/assist/FlightTracker.java', 'com/paperflight/assist/FramePixels.java'
+            include 'com/paperflight/assist/TrackingStats.java', 'com/paperflight/assist/TrackingStatsRegression.java'
             include 'com/paperflight/assist/FlightTrackerTest.java', 'com/paperflight/assist/FramePixelsRegression.java'
+            include 'com/paperflight/assist/Stage13Regression.java'
         }
     }
 }
@@ -22,7 +24,14 @@ def trackerRegression = tasks.register('trackerRegression', JavaExec) {
 
     def screenshot = providers.gradleProperty('referenceScreenshot')
     if (screenshot.isPresent()) {
+        inputs.file(rootProject.file(screenshot.get()))
         args rootProject.file(screenshot.get()).absolutePath
+    }
+    def stage13Screenshot = providers.gradleProperty('stage13Screenshot')
+    if (stage13Screenshot.isPresent()) {
+        def stage13Image = rootProject.file(stage13Screenshot.get())
+        inputs.file(stage13Image)
+        systemProperty 'stage13Screenshot', stage13Image.absolutePath
     }
 }
 
